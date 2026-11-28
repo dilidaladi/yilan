@@ -7,18 +7,70 @@ import UniformTypeIdentifiers
 
 @Suite("轻编辑与副本保存")
 struct PhotoEditTests {
-    private func withSource() throws -> (URL, URL) {
+    private func withSource(opaque: Bool = false) throws -> (URL, URL) {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yilan-edit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let source = folder.appendingPathComponent("source.png")
         let ctx = try #require(CGContext(data: nil, width: 80, height: 60, bitsPerComponent: 8, bytesPerRow: 0,
                                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        if opaque {
+            ctx.setFillColor(red: 0.2, green: 0.4, blue: 0.65, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 60))
+        }
         ctx.setFillColor(red: 0.8, green: 0.05, blue: 0.2, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: 40, height: 60))
         let writer = try #require(CGImageDestinationCreateWithURL(source as CFURL, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(writer, try #require(ctx.makeImage()), nil)
         try #require(CGImageDestinationFinalize(writer))
         return (folder, source)
+    }
+
+    @Test("正负角度都裁掉空角，原图和已有副本保持逐字节一致")
+    func straightenExportsOpaqueCopies() throws {
+        let (folder, source) = try withSource(opaque: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let original = try Data(contentsOf: source)
+        let first = try PhotoEdit(straightenDegrees: 10).export(source, format: .png)
+        let firstBytes = try Data(contentsOf: first)
+        let second = try PhotoEdit(straightenDegrees: -10).export(source, format: .png)
+        #expect(first != source && second != source && second != first)
+        #expect(try Data(contentsOf: source) == original)
+        #expect(try Data(contentsOf: first) == firstBytes)
+
+        for copy in [first, second] {
+            let image = try PhotoEdit.preview(copy).image
+            #expect(image.width == 63 && image.height == 47)
+            let ctx = try #require(CGContext(data: nil, width: image.width, height: image.height,
+                                            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            let rgba = try #require(ctx.data).assumingMemoryBound(to: UInt8.self)
+            #expect((0..<image.height).allSatisfy { row in
+                (0..<image.width).allSatisfy { column in rgba[row * ctx.bytesPerRow + column * 4 + 3] == 255 }
+            })
+        }
+    }
+
+    @Test("拉直可叠加转向、手动裁切和缩放后导出 JPEG")
+    func straightenCombinesWithOtherEdits() throws {
+        let (folder, source) = try withSource(opaque: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let edit = PhotoEdit(turns: 1, crop: CGRect(x: 0.5, y: 0, width: 0.5, height: 1),
+                             percent: 50, straightenDegrees: 45)
+        let jpeg = try edit.export(source, format: .jpg)
+        let image = try #require(CGImageSourceCreateWithURL(jpeg as CFURL, nil))
+        #expect(CGImageSourceGetType(image) as String? == UTType.jpeg.identifier)
+        // 转向后的 60×80 先收为 35×46，右半幅占 18×46 个像素，最后按 50% 导出。
+        #expect(try PhotoEdit.preview(jpeg).size == CGSize(width: 9, height: 23))
+    }
+
+    @Test("窄到无法保留完整像素时禁止导出，归零恢复尺寸")
+    func thinImageResets() {
+        let input = CGSize(width: 100, height: 1)
+        var edit = PhotoEdit(straightenDegrees: 45)
+        #expect(!edit.allowsOutput(input))
+        edit.straightenDegrees = 0
+        #expect(edit.outputSize(input) == input)
     }
 
     @Test("裁切、旋转、缩小后导出；重复保存不覆盖源文件和旧副本")

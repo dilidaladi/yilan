@@ -7,10 +7,12 @@ struct PhotoEdit: Sendable {
     static let full = CGRect(x: 0, y: 0, width: 1, height: 1)
     static let maxPixels = 48_000_000
     static let maxSide = 16_384
+    static let straightenLimit = 45.0
 
     var turns = 0
     var crop = Self.full
     var percent = 100
+    var straightenDegrees = 0.0
 
     enum Format: String, CaseIterable, Identifiable, Sendable {
         case png, jpg
@@ -65,6 +67,7 @@ struct PhotoEdit: Sendable {
     static func preview(_ url: URL) throws -> Preview { try load(url, preview: true) }
 
     var normalizedTurns: Int { (turns % 4 + 4) % 4 }
+    var rotationDegrees: Double { Double(normalizedTurns * 90) + straightenDegrees }
 
     mutating func rotateRight() {
         turns = (normalizedTurns + 1) % 4
@@ -75,6 +78,21 @@ struct PhotoEdit: Sendable {
         normalizedTurns.isMultiple(of: 2) ? size : CGSize(width: size.height, height: size.width)
     }
 
+    /// 保持原比例，取旋转后能完整落在图像内的居中矩形。
+    func canvasSize(_ source: CGSize) -> CGSize {
+        let size = rotatedSize(source)
+        guard straightenDegrees != 0, size.width > 0, size.height > 0 else { return size }
+        let angle = abs(straightenDegrees) * .pi / 180
+        let cosine = cos(angle), sine = sin(angle)
+        let width = size.width, height = size.height
+        // 向内留一个像素供插值采样，避免图像外的透明像素混进副本边缘。
+        let margin: CGFloat = min(width, height) > 2 ? 2 : 0
+        let scale = min((width - margin) / (width * cosine + height * sine),
+                        (height - margin) / (width * sine + height * cosine))
+        let cropped = CGSize(width: floor(width * scale), height: floor(height * scale))
+        return cropped.width >= 1 && cropped.height >= 1 ? cropped : .zero
+    }
+
     func cropPixels(_ size: CGSize) -> CGRect {
         CGRect(x: crop.minX * size.width, y: crop.minY * size.height,
                width: crop.width * size.width, height: crop.height * size.height)
@@ -82,7 +100,7 @@ struct PhotoEdit: Sendable {
     }
 
     func outputSize(_ source: CGSize) -> CGSize {
-        let rect = cropPixels(rotatedSize(source))
+        let rect = cropPixels(canvasSize(source))
         guard !rect.isEmpty, !rect.isNull, (1...200).contains(percent) else { return .zero }
         let scale = CGFloat(percent) / 100
         return CGSize(width: max(1, (rect.width * scale).rounded()), height: max(1, (rect.height * scale).rounded()))
@@ -115,30 +133,52 @@ struct PhotoEdit: Sendable {
         return ctx
     }
 
+    private static func fillJPEGBackground(_ ctx: CGContext, in bounds: CGRect) {
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(bounds)
+    }
+
+    private func renderStraightened(_ source: Preview, width: Int, height: Int, format: Format) throws -> CGImage {
+        let canvas = canvasSize(source.size)
+        let rect = cropPixels(canvas)
+        let ctx = try Self.context(width, height, opaque: format == .jpg)
+        if format == .jpg {
+            Self.fillJPEGBackground(ctx, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        ctx.interpolationQuality = .high
+        // 裁切框用左上原点，CGContext 用左下原点。直接绘制到最终尺寸，避免生成更大的中间图。
+        ctx.scaleBy(x: CGFloat(width) / rect.width, y: CGFloat(height) / rect.height)
+        ctx.translateBy(x: canvas.width / 2 - rect.minX, y: rect.maxY - canvas.height / 2)
+        ctx.rotate(by: -rotationDegrees * .pi / 180)
+        ctx.draw(source.image, in: CGRect(x: -source.size.width / 2, y: -source.size.height / 2,
+                                         width: source.size.width, height: source.size.height))
+        guard let image = ctx.makeImage() else { throw Failure.cannotExport }
+        return image
+    }
+
+    private func renderOrthogonal(_ source: Preview, width: Int, height: Int, format: Format) throws -> CGImage {
+        let rotated = try Self.rotate(source.image, turns: normalizedTurns)
+        let rect = cropPixels(CGSize(width: rotated.width, height: rotated.height))
+        guard !rect.isEmpty, let cropped = rotated.cropping(to: rect) else { throw Failure.cannotExport }
+        if format == .png, cropped.width == width, cropped.height == height { return cropped }
+
+        let ctx = try Self.context(width, height, opaque: format == .jpg)
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        if format == .jpg { Self.fillJPEGBackground(ctx, in: bounds) }
+        ctx.interpolationQuality = .high
+        ctx.draw(cropped, in: bounds)
+        guard let image = ctx.makeImage() else { throw Failure.cannotExport }
+        return image
+    }
+
     func export(_ url: URL, format: Format) throws -> URL {
         let source = try Self.load(url, preview: false)
         let output = outputSize(source.size)
         let width = Int(output.width), height = Int(output.height)
         try Self.checkSize(width, height)
-        let rotated = try Self.rotate(source.image, turns: normalizedTurns)
-        let rect = cropPixels(CGSize(width: rotated.width, height: rotated.height))
-        guard !rect.isEmpty, let cropped = rotated.cropping(to: rect) else { throw Failure.cannotExport }
-
-        let image: CGImage
-        if format == .png, cropped.width == width, cropped.height == height {
-            image = cropped
-        } else {
-            let ctx = try Self.context(width, height, opaque: format == .jpg)
-            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-            if format == .jpg {
-                ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-                ctx.fill(bounds)
-            }
-            ctx.interpolationQuality = .high
-            ctx.draw(cropped, in: bounds)
-            guard let rendered = ctx.makeImage() else { throw Failure.cannotExport }
-            image = rendered
-        }
+        let image = try straightenDegrees == 0
+            ? renderOrthogonal(source, width: width, height: height, format: format)
+            : renderStraightened(source, width: width, height: height, format: format)
 
         let folder = url.deletingLastPathComponent()
         let temporary = folder.appendingPathComponent(".yilan-copy-\(UUID().uuidString)")

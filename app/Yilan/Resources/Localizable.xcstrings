@@ -1,6 +1,36 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "角度过大，无法保留完整像素。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This angle leaves no complete pixels. Reduce the angle to continue."
+          }
+        }
+      }
+    },
+    "重置拉直" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset Angle"
+          }
+        }
+      }
+    },
+    "拉直" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Straighten"
+          }
+        }
+      }
+    },
     "信息" : {
       "localizations" : {
         "en" : {

@@ -11,6 +11,7 @@ struct PhotoEditorView: View {
     @State private var format: PhotoEdit.Format = .png
     @State private var saving = false
     @State private var error: String?
+    @State private var adjustingAngle = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -18,7 +19,13 @@ struct PhotoEditorView: View {
             Text(item.name).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
 
             Group {
-                if let preview { canvas(preview) }
+                if let preview {
+                    if edit.canvasSize(preview.size) != .zero {
+                        canvas(preview)
+                    } else {
+                        Text("角度过大，无法保留完整像素。").foregroundStyle(.secondary)
+                    }
+                }
                 else if error == nil { ProgressView() }
             }
             .frame(maxWidth: .infinity)
@@ -26,6 +33,8 @@ struct PhotoEditorView: View {
             .background(.black.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
 
             if let preview {
+                straightenControl
+                    .disabled(saving)
                 HStack(spacing: 12) {
                     Button("向右旋转") { edit.rotateRight() }
                     Button("重置裁切") { edit.crop = PhotoEdit.full }.disabled(edit.crop == PhotoEdit.full)
@@ -79,17 +88,37 @@ struct PhotoEditorView: View {
         }
     }
 
+    private var straightenControl: some View {
+        HStack(spacing: 12) {
+            Slider(
+                value: Binding(
+                    get: { edit.straightenDegrees },
+                    set: { edit.straightenDegrees = ($0 * 10).rounded() / 10 }
+                ),
+                in: -PhotoEdit.straightenLimit...PhotoEdit.straightenLimit, step: 0.1,
+                onEditingChanged: { adjustingAngle = $0 },
+                label: { Text("拉直") }
+            )
+            Text(verbatim: edit.straightenDegrees.formatted(.number.precision(.fractionLength(1))) + "°")
+                .monospacedDigit()
+                .frame(width: 58, alignment: .trailing)
+                .accessibilityHidden(true)
+            Button("重置拉直") { edit.straightenDegrees = 0 }
+                .disabled(edit.straightenDegrees == 0)
+        }
+    }
+
     private func canvas(_ preview: PhotoEdit.Preview) -> some View {
         GeometryReader { geo in
-            let rotated = edit.rotatedSize(preview.size)
-            let scale = min(geo.size.width / rotated.width, geo.size.height / rotated.height)
-            let width = rotated.width * scale
-            let height = rotated.height * scale
+            let canvasSize = edit.canvasSize(preview.size)
+            let scale = min(geo.size.width / canvasSize.width, geo.size.height / canvasSize.height)
+            let width = canvasSize.width * scale
+            let height = canvasSize.height * scale
             Color.clear.frame(width: width, height: height).overlay {
                 Image(decorative: preview.image, scale: 1)
                     .resizable()
                     .frame(width: preview.size.width * scale, height: preview.size.height * scale)
-                    .rotationEffect(.degrees(Double(edit.normalizedTurns * 90)))
+                    .rotationEffect(.degrees(edit.rotationDegrees))
                     .accessibilityHidden(true)
             }
             .overlay(alignment: .topLeading) {
@@ -104,6 +133,23 @@ struct PhotoEditorView: View {
                     Rectangle().strokeBorder(.white, lineWidth: 1.5)
                         .frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)
+                }
+            }
+            .overlay {
+                if adjustingAngle {
+                    Path { path in
+                        for fraction in [0.25, 0.5, 0.75] {
+                            let x = width * fraction, y = height * fraction
+                            path.move(to: CGPoint(x: x, y: 0))
+                            path.addLine(to: CGPoint(x: x, y: height))
+                            path.move(to: CGPoint(x: 0, y: y))
+                            path.addLine(to: CGPoint(x: width, y: y))
+                        }
+                    }
+                    .stroke(.white.opacity(0.6), lineWidth: 1)
+                    .shadow(color: .black, radius: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
             }
             .clipped()
