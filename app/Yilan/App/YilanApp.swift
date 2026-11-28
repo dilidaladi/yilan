@@ -122,6 +122,17 @@ struct AppCommands: Commands {
                 .keyboardShortcut("z", modifiers: [.command, .shift])
                 .disabled(model.mainWindowIsKey)
         }
+        CommandGroup(replacing: .pasteboard) {
+            Button("拷贝文件") { model.copyFromMenu() }
+                .keyboardShortcut("c")
+                .disabled(model.mainWindowIsKey && (model.current == nil || model.pendingDelete != nil))
+            if !model.mainWindowIsKey {
+                Button("剪切") { NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil) }
+                    .keyboardShortcut("x")
+                Button("粘贴") { NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil) }
+                    .keyboardShortcut("v")
+            }
+        }
         CommandGroup(before: .toolbar) {
             filterToggle("全部", .all, key: "1")
             filterToggle("只看图片", .images, key: "2")

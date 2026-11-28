@@ -356,6 +356,30 @@ struct FastSwitchTests {
             && model.placeholder == nil && model.failure == nil
     }
 
+    @Test("快速切走后，旧缓存查询不能覆盖当前画面")
+    func staleCacheLookupDoesNotShowAnotherPhoto() async throws {
+        let fake = FakeDecoder()
+        let (model, items, _) = makeModel(fake)
+        try #require(await waitUntil { isFullyShown(model, items[0]) })
+        for item in items.dropFirst() { await fake.block(item.url) }
+        var wrong = false
+        let observer = Task { @MainActor in
+            while !Task.isCancelled {
+                if let shown = model.displayedItem, let current = model.current, shown != current { wrong = true }
+                await Task.yield()
+            }
+        }
+        for round in 0..<60 {
+            model.select(4 + round % 3)
+            model.select(0)
+            for _ in 0..<20 { await Task.yield() }
+        }
+        try #require(await waitUntil { isFullyShown(model, items[0]) })
+        observer.cancel()
+        for item in items.dropFirst() { await fake.release(item.url) }
+        #expect(!wrong)
+    }
+
     @Test("同名、同大小、同时间的替换文件会刷新主图和缩略图")
     func sameMetadataReplacementRefreshes() async throws {
         let fm = FileManager.default

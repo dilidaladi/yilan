@@ -83,6 +83,9 @@ struct RootView: View {
             onNeedsFullResolution: { model.requestFullResolution() },
             onDisplayChanged: { model.displayDidChange(maxPixel: $0) }
         )
+        .contextMenu {
+            if let item = model.current { FileContextMenu(item: item, model: model) }
+        }
     }
 
     private var bottomInset: CGFloat {

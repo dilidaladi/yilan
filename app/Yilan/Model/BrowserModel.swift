@@ -364,7 +364,11 @@ final class BrowserModel {
         item.format == .svg ? .display(maxPixel: 8192) : .full
     }
 
+    private var loadGeneration = 0
+
     private func loadCurrent() {
+        loadGeneration += 1
+        let generation = loadGeneration
         refreshInfo()
         loadTask?.cancel()
         fullResTask?.cancel()
@@ -385,7 +389,10 @@ final class BrowserModel {
         updateAmbient(for: item)
         let variant = displayVariant(for: item)
         loadTask = Task {
-            if let hit = await pipeline.cached(item, variant) {
+            let isStale = { Task.isCancelled || self.loadGeneration != generation || self.current != item }
+            let hit = await pipeline.cached(item, variant)
+            guard !isStale() else { return }
+            if let hit {
                 show(hit, for: item)
                 preloadNeighbors()
                 return
@@ -398,7 +405,9 @@ final class BrowserModel {
                 placeholder = ThumbnailStore.shared.cached(item)?.image
             }
             if item.format == .raw {
-                if let preview = try? await pipeline.image(item, .rawPreview), !Task.isCancelled {
+                let preview = try? await pipeline.image(item, .rawPreview)
+                guard !isStale() else { return }
+                if let preview {
                     show(preview, for: item)
                     isDecodingRaw = true
                 }
@@ -406,10 +415,10 @@ final class BrowserModel {
             }
             do {
                 let image = try await decodeCurrent(item, variant)
-                guard !Task.isCancelled else { return }
+                guard !isStale() else { return }
                 show(image, for: item)
             } catch let decodeFailure as DecodeFailure {
-                guard !Task.isCancelled else { return }
+                guard !isStale() else { return }
                 displayed = nil
                 placeholder = nil
                 failure = decodeFailure
@@ -500,6 +509,22 @@ final class BrowserModel {
     func revealCurrentInFinder() {
         guard let url = current?.url else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func copyFile(_ item: MediaItem, to pasteboard: NSPasteboard = .general) -> Bool {
+        let url = URL(filePath: item.url.path, directoryHint: .notDirectory)
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([url as NSURL])
+    }
+
+    func copyFromMenu() {
+        if mainWindowIsKey {
+            guard pendingDelete == nil, let item = current else { return }
+            if copyFile(item) { showToast(symbol: "doc.on.doc", text: String(localized: "已拷贝")) }
+        } else {
+            NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+        }
     }
 
     func copyCurrentPath() {

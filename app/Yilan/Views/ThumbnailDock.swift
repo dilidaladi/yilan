@@ -79,6 +79,7 @@ struct ThumbnailStrip: View {
                                 ThumbnailCell(item: item, selected: item == current, fresh: fresh.contains(item.url))
                             }
                             .buttonStyle(.plain)
+                            .contextMenu { FileContextMenu(item: item, model: BrowserModel.shared) }
                             .help(item.name)
                             .accessibilityLabel(item.name)
                             .accessibilityAddTraits(item == current ? .isSelected : [])
