@@ -228,6 +228,43 @@ struct RawDecodeQueueTests {
         try #require(await waitUntil { await pipeline.cached(neighbor, display) != nil })
     }
 
+    @Test("只预取最近 RAW 的内嵌预览，取消后等实际退出才开始下一次预取")
+    func boundsSpeculativeRawPreviews() async throws {
+        let first = fakeItem("first.nef")
+        let second = fakeItem("second.nef")
+        let previews = GatedDecoder()
+        let full = GatedDecoder()
+        defer { Task {
+            await previews.releaseAll()
+            await full.releaseAll()
+        } }
+        let pipeline = ImagePipeline { item, variant in
+            try await (variant == .rawPreview ? previews : full).decode(item)
+        }
+
+        await pipeline.updatePreloads([(first, display), (second, display)], keeping: [first.url, second.url],
+                                      generation: 1, warmNearestRawPreview: true)
+        try #require(await waitUntil { await previews.calls == 1 })
+        #expect(await previews.order == [first.url])
+        #expect(await !pipeline.isInFlight(second, .rawPreview))
+
+        await pipeline.updatePreloads([(second, display)], keeping: [second.url], generation: 2,
+                                      warmNearestRawPreview: true)
+        #expect(await !pipeline.isInFlight(first, .rawPreview))
+        #expect(await !pipeline.isInFlight(second, .rawPreview))
+        await previews.open(1)
+
+        try #require(await waitUntil {
+            await pipeline.updatePreloads([(second, display)], keeping: [second.url], generation: 2,
+                                          warmNearestRawPreview: true)
+            return await previews.calls == 2
+        })
+        #expect(await previews.order == [first.url, second.url])
+        #expect(await pipeline.cached(first, .rawPreview) == nil)
+        await previews.open(2)
+        try #require(await waitUntil { await pipeline.cached(second, .rawPreview) != nil })
+    }
+
     @Test("切图时同时登记当前图、调整预加载顺序、取消过期解码")
     func reordersAndDropsObsoleteWork() async throws {
         let old = fakeItem("old.nef")
@@ -351,11 +388,13 @@ struct DecoderFixtureTests {
         let url = try rawWithEmbeddedJPEG(in: dir)
         let item = try realItem(url)
         let bytes = try Data(contentsOf: url)
-        #expect(throws: DecodeFailure.self) { try ImageDecoder.decodeStill(item, maxPixel: 640) }
-        let image = try await ImageDecoder.decode(item, variant: .display(maxPixel: 640))
+        #expect(throws: DecodeFailure.self) { try ImageDecoder.decodeStill(item, maxPixel: 2000) }
+        await #expect(throws: DecodeFailure.self) { try await ImageDecoder.decode(item, variant: .rawPreview) }
+        // 最终相机预览仍按显示尺寸解码，可以超过临时预览的 1600 像素。
+        let image = try await ImageDecoder.decode(item, variant: .display(maxPixel: 2000))
         #expect(image.isCameraPreview && !image.isPreview)
-        #expect(image.image.width == 640 && image.image.height == 480)
-        #expect(image.pixelSize == CGSize(width: 640, height: 480))
+        #expect(image.image.width == 2000 && image.image.height == 1500)
+        #expect(image.pixelSize == CGSize(width: 2000, height: 1500))
         #expect(try Data(contentsOf: url) == bytes)
     }
 

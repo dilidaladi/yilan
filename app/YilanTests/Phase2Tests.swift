@@ -106,20 +106,20 @@ struct NavigationTests {
         #expect(Navigation.target(from: 0, delta: 1, count: 1, wrap: true) == nil)
     }
 
-    @Test("沿翻页方向优先预加载最近两项")
+    @Test("沿翻页方向优先预加载最近几项")
     func directionalPreloads() {
-        #expect(Navigation.preloadTargets(from: 2, direction: 1, count: 6, wrap: false) == [3, 4])
-        #expect(Navigation.preloadTargets(from: 2, direction: -1, count: 6, wrap: false) == [1, 0])
-        #expect(Navigation.preloadTargets(from: 4, direction: 1, count: 6, wrap: false) == [5])
-        #expect(Navigation.preloadTargets(from: 0, direction: -1, count: 6, wrap: false).isEmpty)
+        #expect(Navigation.preloadTargets(from: 2, direction: 1, count: 6, wrap: false, limit: 4) == [3, 4, 5])
+        #expect(Navigation.preloadTargets(from: 2, direction: -1, count: 6, wrap: false, limit: 4) == [1, 0])
+        #expect(Navigation.preloadTargets(from: 4, direction: 1, count: 6, wrap: false, limit: 4) == [5])
+        #expect(Navigation.preloadTargets(from: 0, direction: -1, count: 6, wrap: false, limit: 4).isEmpty)
     }
 
     @Test("循环预加载延续原方向且跳过当前项")
     func wrappedPreloads() {
-        #expect(Navigation.preloadTargets(from: 5, direction: 1, count: 6, wrap: true) == [0, 1])
-        #expect(Navigation.preloadTargets(from: 0, direction: -1, count: 6, wrap: true) == [5, 4])
-        #expect(Navigation.preloadTargets(from: 0, direction: -1, count: 2, wrap: true) == [1])
-        #expect(Navigation.preloadTargets(from: 0, direction: 1, count: 1, wrap: true).isEmpty)
+        #expect(Navigation.preloadTargets(from: 5, direction: 1, count: 6, wrap: true, limit: 4) == [0, 1, 2, 3])
+        #expect(Navigation.preloadTargets(from: 0, direction: -1, count: 6, wrap: true, limit: 4) == [5, 4, 3, 2])
+        #expect(Navigation.preloadTargets(from: 0, direction: -1, count: 2, wrap: true, limit: 4) == [1])
+        #expect(Navigation.preloadTargets(from: 0, direction: 1, count: 1, wrap: true, limit: 4).isEmpty)
     }
 }
 

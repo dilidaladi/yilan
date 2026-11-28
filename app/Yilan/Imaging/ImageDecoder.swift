@@ -17,6 +17,8 @@ enum ImageDecoder {
     /// 一次解码的长边上限：再大的图（例如几万像素的全景、扫描件）也只解到这么大，避免占满内存。
     /// 超出部分要靠分块显示，以后再做
     static let maxDecodePixel = 16384
+    /// 翻页时短暂显示的内嵌预览，长边最多 1600 像素。
+    private static let rawPreviewMaxPixel = 1600
     /// 一张动图所有帧加起来最多占用的内存
     static let animationMemoryBudget = 256 * 1024 * 1024
     static let maxAnimationFrames = 600
@@ -43,8 +45,12 @@ enum ImageDecoder {
         case .standard:
             return try decodeStill(item, maxPixel: variant.maxPixel)
         case .raw:
-            if variant == .rawPreview { return try decodeEmbeddedPreview(item) }
-            return try decodeRAW(item, variant: variant)
+            return try autoreleasepool {
+                if variant == .rawPreview {
+                    return try decodeEmbeddedPreview(item, maxPixel: rawPreviewMaxPixel)
+                }
+                return try decodeRAW(item, variant: variant)
+            }
         }
     }
 
@@ -113,16 +119,16 @@ enum ImageDecoder {
     }
 
     /// RAW 内嵌预览：只取文件里已有的 JPEG 预览，不做完整解码
-    static func decodeEmbeddedPreview(_ item: MediaItem, maxPixel: Int? = nil) throws -> DecodedImage {
+    static func decodeEmbeddedPreview(_ item: MediaItem, maxPixel: Int) throws -> DecodedImage {
         let source = try makeSource(item)
         let size = orientedPixelSize(source)
-        var options: [CFString: Any] = [
+        let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
             kCGImageSourceCreateThumbnailFromImageAlways: false,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
         ]
-        if let maxPixel { options[kCGImageSourceThumbnailMaxPixelSize] = maxPixel }
         try Task.checkCancellation()
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw DecodeFailure(reason: "没有内嵌预览", detail: "")   // 只在内部用（调用方会改为完整解码），不显示给用户，不用翻译

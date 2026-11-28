@@ -38,6 +38,8 @@ actor ImagePipeline {
     // 前台在前；每次看图请求把自己的任务移到最前，预加载则保持翻页顺序。
     private var pendingRaw: [RawRequest] = []
     private var activeRaw: UUID?
+    // 已取消的预取也要等 ImageIO 返回才释放名额。当前照片仍可直接取预览。
+    private var warmingRawPreview: UUID?
     private var preloadGeneration = 0
     /// 已知打不开的文件（只记文件本身损坏的；文件不见了、读不了不记，下次还会重试）
     private var failures: [Key: DecodeFailure] = [:]
@@ -147,6 +149,7 @@ actor ImagePipeline {
     }
 
     private func finished(_ key: Key, id: UUID, result: Result<DecodedImage, Error>) {
+        if warmingRawPreview == id { warmingRawPreview = nil }
         if inFlight[key]?.id == id {
             inFlight[key] = nil
             switch result {
@@ -174,7 +177,7 @@ actor ImagePipeline {
 
     /// 一次更新取消过期预加载、登记当前图，并让仍在等待的 RAW 按新方向排序。
     func updatePreloads(_ requests: [(MediaItem, ImageDecoder.Variant)], keeping keep: Set<URL>, generation: Int,
-                        current: (MediaItem, ImageDecoder.Variant)? = nil) {
+                        current: (MediaItem, ImageDecoder.Variant)? = nil, warmNearestRawPreview: Bool = false) {
         guard !Task.isCancelled, generation >= preloadGeneration else { return }
         preloadGeneration = generation
         let currentKey = current.map { Self.key($0.0, $0.1) }
@@ -192,6 +195,12 @@ actor ImagePipeline {
             pendingRaw.insert(request, at: beforePreloads)
         }
         startNextRaw()
+        if warmNearestRawPreview, warmingRawPreview == nil,
+           let (item, variant) = requests.first(where: { $0.0.format == .raw }),
+           cached(item, variant) == nil {
+            preload(item, .rawPreview)
+            warmingRawPreview = inFlight[Self.key(item, .rawPreview)]?.id
+        }
     }
 
     /// 取消不在 keep 里的进行中的解码（切换太快时，旧的预加载不再需要）

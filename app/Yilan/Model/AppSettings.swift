@@ -134,12 +134,15 @@ enum Navigation {
         return (next % count + count) % count
     }
 
-    /// 顺着翻页方向取最近两项，循环时不把当前项重复算进去。
-    static func preloadTargets(from index: Int, direction: Int, count: Int, wrap: Bool) -> [Int] {
-        guard let first = target(from: index, delta: direction, count: count, wrap: wrap) else { return [] }
-        if let second = target(from: first, delta: direction, count: count, wrap: wrap), second != index {
-            return [first, second]
+    /// 顺着翻页方向取最近的项，循环时不把当前项重复算进去。
+    static func preloadTargets(from index: Int, direction: Int, count: Int, wrap: Bool, limit: Int) -> [Int] {
+        var targets: [Int] = []
+        var cursor = index
+        while targets.count < limit {
+            guard let next = target(from: cursor, delta: direction, count: count, wrap: wrap), next != index else { break }
+            targets.append(next)
+            cursor = next
         }
-        return [first]
+        return targets
     }
 }

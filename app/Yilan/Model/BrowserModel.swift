@@ -404,8 +404,13 @@ final class BrowserModel {
         loadTask = Task {
             let isStale = { Task.isCancelled || self.loadGeneration != generation || self.current != item }
             guard !isStale() else { return }
-            await pipeline.updatePreloads([], keeping: preloadKeepSet(), generation: generation,
-                                          current: item.format == .raw ? (item, variant) : nil)
+            let neighbors = neighborsForPreload()
+            let keep = Set(neighbors.map(\.url) + [item.url])
+            let raw = item.format == .raw
+            let ahead = raw ? neighbors.filter { $0.format == .raw }.map { ($0, displayVariant(for: $0)) } : []
+            // 提前把下一批 RAW 排好，当前图完成后队列立即继续。
+            await pipeline.updatePreloads(ahead, keeping: keep, generation: generation,
+                                          current: raw ? (item, variant) : nil, warmNearestRawPreview: raw)
             guard !isStale() else { return }
             let hit = await pipeline.cached(item, variant)
             guard !isStale() else { return }
@@ -422,7 +427,7 @@ final class BrowserModel {
                 placeholder = ThumbnailStore.shared.cached(item)?.image
             }
             // 当前 RAW 大图已排入队列；内嵌预览可以并行准备。
-            let previewTask: Task<Void, Never>? = item.format == .raw ? Task {
+            let previewTask: Task<Void, Never>? = raw ? Task {
                 if let preview = try? await pipeline.image(item, .rawPreview), !isStale() {
                     show(preview, for: item)
                     isDecodingRaw = true
@@ -473,23 +478,21 @@ final class BrowserModel {
         // 动图解码很占内存，不预加载整图；视频只预加载静帧。
         let variants = neighbors.filter { $0.format != .gif }.map { ($0, displayVariant(for: $0)) }
         let keep = Set(neighbors.map(\.url) + [current?.url].compactMap { $0 })
-        await pipeline.updatePreloads(variants, keeping: keep, generation: generation)
+        await pipeline.updatePreloads(variants, keeping: keep, generation: generation,
+                                      warmNearestRawPreview: true)
         guard !Task.isCancelled, generation == loadGeneration else { return }
-        for item in neighbors { prefetchAmbient(for: item) }
+        for item in neighbors.lazy.filter({ $0.format == .raw }).prefix(2) { prefetchAmbient(for: item) }
+        for item in neighbors where item.format != .raw { prefetchAmbient(for: item) }
     }
 
     private func neighborsForPreload() -> [MediaItem] {
         guard let index = currentIndex else { return [] }
         let ahead = Navigation.preloadTargets(from: index, direction: preloadDirection, count: items.count,
-                                             wrap: settings.wrapAround)
+                                              wrap: settings.wrapAround, limit: 4)
         let directionalRAW = ahead.map { items[$0] }.filter { $0.format == .raw }
         let other = [index + 1, index - 1, index + 2, index - 2]
             .filter { items.indices.contains($0) }.map { items[$0] }.filter { $0.format != .raw }
         return directionalRAW + other
-    }
-
-    private func preloadKeepSet() -> Set<URL> {
-        Set(neighborsForPreload().map(\.url) + [current?.url].compactMap { $0 })
     }
 
     /// 放大超过屏幕解码尺寸时，换成原始分辨率
