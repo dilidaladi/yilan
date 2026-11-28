@@ -133,4 +133,13 @@ enum Navigation {
         guard wrap, count > 1 else { return nil }
         return (next % count + count) % count
     }
+
+    /// 顺着翻页方向取最近两项，循环时不把当前项重复算进去。
+    static func preloadTargets(from index: Int, direction: Int, count: Int, wrap: Bool) -> [Int] {
+        guard let first = target(from: index, delta: direction, count: count, wrap: wrap) else { return [] }
+        if let second = target(from: first, delta: direction, count: count, wrap: wrap), second != index {
+            return [first, second]
+        }
+        return [first]
+    }
 }

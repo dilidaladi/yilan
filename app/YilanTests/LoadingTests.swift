@@ -187,17 +187,121 @@ struct PipelineTests {
     }
 }
 
+@Suite("RAW 高清解码队列")
+struct RawDecodeQueueTests {
+    let display = ImageDecoder.Variant.display(maxPixel: 3000)
+
+    @Test("同一时刻只解一张 RAW 大图，当前图提到队首，内嵌预览不用等")
+    func prioritizesCurrentAndDeduplicates() async throws {
+        let active = fakeItem("active.nef")
+        let neighbor = fakeItem("neighbor.nef")
+        let current = fakeItem("current.nef")
+        let decoder = GatedDecoder()
+        defer { Task { await decoder.releaseAll() } }
+        let pipeline = ImagePipeline { item, variant in
+            if variant == .rawPreview {
+                return DecodedImage(image: pixel(), pixelSize: CGSize(width: 1, height: 1), isPreview: true)
+            }
+            return try await decoder.decode(item)
+        }
+        await pipeline.preload(active, .full)
+        try #require(await waitUntil { await decoder.calls == 1 })
+        await pipeline.preload(neighbor, display)
+        await pipeline.preload(current, display)
+        await pipeline.preload(current, .rawPreview)
+        try #require(await waitUntil { await pipeline.cached(current, .rawPreview) != nil })
+
+        let load = Task { try await pipeline.image(current, display) }
+        try #require(await waitUntil { await pipeline.isQueuedForeground(current, display) })
+        #expect(await decoder.order == [active.url])
+
+        await decoder.open(1)
+        try #require(await waitUntil { await decoder.calls == 2 })
+        #expect(await decoder.order == [active.url, current.url])
+
+        await decoder.open(2)
+        let shown = try await load.value
+        #expect(await pipeline.cached(current, display) === shown)
+        try #require(await waitUntil { await decoder.calls == 3 })
+        #expect(await decoder.order == [active.url, current.url, neighbor.url])
+        await decoder.open(3)
+        try #require(await waitUntil { await pipeline.cached(neighbor, display) != nil })
+    }
+
+    @Test("切图时同时登记当前图、调整预加载顺序、取消过期解码")
+    func reordersAndDropsObsoleteWork() async throws {
+        let old = fakeItem("old.nef")
+        let current = fakeItem("current.nef")
+        let first = fakeItem("first.nef")
+        let second = fakeItem("second.nef")
+        let obsolete = fakeItem("obsolete.nef")
+        let decoder = GatedDecoder()
+        defer { Task { await decoder.releaseAll() } }
+        let pipeline = ImagePipeline { item, _ in try await decoder.decode(item) }
+
+        await pipeline.preload(old, display)
+        try #require(await waitUntil { await decoder.calls == 1 })
+        await pipeline.preload(second, display)
+        await pipeline.preload(first, display)
+        await pipeline.preload(obsolete, display)
+        await pipeline.preload(current, display)
+        await pipeline.updatePreloads([(first, display), (second, display)],
+                                      keeping: [first.url, second.url], generation: 2, current: (current, display))
+        await pipeline.updatePreloads([(obsolete, display)], keeping: [obsolete.url], generation: 1)
+        #expect(await decoder.order == [old.url])
+        #expect(await !pipeline.isInFlight(old, display))
+        #expect(await !pipeline.isInFlight(obsolete, display))
+        #expect(await pipeline.isQueuedForeground(current, display))
+        let load = Task { try await pipeline.image(current, display) }
+
+        await decoder.open(1)
+        try #require(await waitUntil { await decoder.calls == 2 })
+        #expect(await decoder.order == [old.url, current.url])
+        #expect(await pipeline.cached(old, display) == nil)
+        await decoder.open(2)
+        let shown = try await load.value
+        #expect(await pipeline.cached(current, display) === shown)
+        try #require(await waitUntil { await decoder.calls == 3 })
+        #expect(await decoder.order == [old.url, current.url, first.url])
+        await decoder.open(3)
+        try #require(await waitUntil { await decoder.calls == 4 })
+        #expect(await decoder.order == [old.url, current.url, first.url, second.url])
+        await decoder.open(4)
+        try #require(await waitUntil { await pipeline.cached(second, display) != nil })
+
+        await pipeline.updatePreloads([], keeping: [], generation: 3, current: (current, display))
+        #expect(await !pipeline.isInFlight(current, display))
+    }
+}
+
 /// 每次调用各有一道门，按调用次序放行；不理会取消
 private actor GatedDecoder {
-    private(set) var calls = 0
+    private(set) var order: [URL] = []
+    var calls: Int { order.count }
     private var opened: Set<Int> = []
+    private var waiters: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var allOpen = false
 
-    func open(_ n: Int) { opened.insert(n) }
+    func open(_ n: Int) {
+        if let waiter = waiters.removeValue(forKey: n) {
+            waiter.resume()
+        } else {
+            opened.insert(n)
+        }
+    }
+
+    func releaseAll() {
+        allOpen = true
+        for waiter in waiters.values { waiter.resume() }
+        waiters.removeAll()
+    }
 
     func decode(_ item: MediaItem) async throws -> DecodedImage {
-        calls += 1
+        order.append(item.url)
         let n = calls
-        while !opened.contains(n) { try? await Task.sleep(for: .milliseconds(2)) }
+        if !allOpen && !opened.contains(n) {
+            await withCheckedContinuation { waiters[n] = $0 }
+        }
         return DecodedImage(image: pixel(), pixelSize: CGSize(width: 1, height: 1))
     }
 }

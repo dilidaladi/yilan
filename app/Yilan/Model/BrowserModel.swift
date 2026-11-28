@@ -92,6 +92,7 @@ final class BrowserModel {
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var fullResTask: Task<Void, Never>?
+    @ObservationIgnored private var preloadDirection = 1
     @ObservationIgnored private var ambientTask: Task<Void, Never>?
     @ObservationIgnored private var hideTask: Task<Void, Never>?
     /// 自动隐藏的时间点：鼠标一直在动时只往后推，不每次都新建计时任务
@@ -239,8 +240,9 @@ final class BrowserModel {
         items = filter.apply(allItems)
         displayed = nil
         displayedItem = nil
+        preloadDirection = 1
         let index = FilterSelection.index(keeping: opened, in: allItems, newList: items)
-        select(index)
+        select(index, direction: preloadDirection)
     }
 
     /// 按 allItems 重新数“全部 / 图片 / 视频”
@@ -265,7 +267,7 @@ final class BrowserModel {
         if let index, items[index] == previous {
             currentIndex = index   // 同一个文件，只是位置变了：不重新加载
         } else {
-            select(index)
+            select(index, direction: preloadDirection)
         }
     }
 
@@ -293,19 +295,24 @@ final class BrowserModel {
         if items[safe: index] == previous {
             currentIndex = index   // 当前文件还在，原地不动，不需要重新加载
         } else {
-            select(index)
+            select(index, direction: preloadDirection)
         }
     }
 
     // MARK: - 切换
 
-    func select(_ index: Int?) {
+    func select(_ index: Int?, direction: Int? = nil) {
         guard let index, items.indices.contains(index) else {
             currentIndex = nil
             loadCurrent()
             return
         }
         guard index != currentIndex || displayedItem != items[index] else { return }
+        if let direction {
+            preloadDirection = direction
+        } else if let currentIndex, index != currentIndex {
+            preloadDirection = index > currentIndex ? 1 : -1
+        }
         Perf.beginSwitch(to: items[index].url)
         currentIndex = index
         rotation = 0
@@ -319,10 +326,11 @@ final class BrowserModel {
     func first() { if !items.isEmpty { select(0) } }
     func last() { if !items.isEmpty { select(items.count - 1) } }
     func step(_ delta: Int) {
+        let direction = delta > 0 ? 1 : -1
         guard let i = currentIndex,
-              let target = Navigation.target(from: i, delta: delta > 0 ? 1 : -1, count: items.count, wrap: settings.wrapAround)
+              let target = Navigation.target(from: i, delta: direction, count: items.count, wrap: settings.wrapAround)
         else { return }
-        select(target)
+        select(target, direction: direction)
     }
 
     // MARK: - 加载大图
@@ -388,17 +396,22 @@ final class BrowserModel {
             failure = nil
             ambient = nil
             ambientItemURL = nil
+            Task { await pipeline.updatePreloads([], keeping: [], generation: generation) }
             return
         }
         updateAmbient(for: item)
         let variant = displayVariant(for: item)
         loadTask = Task {
             let isStale = { Task.isCancelled || self.loadGeneration != generation || self.current != item }
+            guard !isStale() else { return }
+            await pipeline.updatePreloads([], keeping: preloadKeepSet(), generation: generation,
+                                          current: item.format == .raw ? (item, variant) : nil)
+            guard !isStale() else { return }
             let hit = await pipeline.cached(item, variant)
             guard !isStale() else { return }
             if let hit {
                 show(hit, for: item)
-                preloadNeighbors()
+                await preloadNeighbors(generation: generation)
                 return
             }
             // 还没解码好：先用缩略图占位（模糊一点也比黑屏好）
@@ -408,21 +421,22 @@ final class BrowserModel {
                 displayedItem = item
                 placeholder = ThumbnailStore.shared.cached(item)?.image
             }
-            if item.format == .raw {
-                let preview = try? await pipeline.image(item, .rawPreview)
-                guard !isStale() else { return }
-                if let preview {
+            // 当前 RAW 大图已排入队列；内嵌预览可以并行准备。
+            let previewTask: Task<Void, Never>? = item.format == .raw ? Task {
+                if let preview = try? await pipeline.image(item, .rawPreview), !isStale() {
                     show(preview, for: item)
                     isDecodingRaw = true
                 }
-                preloadNeighbors()
-            }
+            } : nil
+            defer { previewTask?.cancel() }
             do {
                 let image = try await decodeCurrent(item, variant)
                 guard !isStale() else { return }
+                previewTask?.cancel()
                 show(image, for: item)
             } catch let decodeFailure as DecodeFailure {
                 guard !isStale() else { return }
+                previewTask?.cancel()
                 displayed = nil
                 placeholder = nil
                 failure = decodeFailure
@@ -430,7 +444,7 @@ final class BrowserModel {
                 return   // 切到了别的文件
             }
             isDecodingRaw = false
-            preloadNeighbors()
+            await preloadNeighbors(generation: generation)
         }
     }
 
@@ -453,32 +467,29 @@ final class BrowserModel {
         failure = nil
     }
 
-    /// 预加载前后各 2 张；离开这个范围的进行中解码会被取消
-    private func preloadNeighbors() {
-        guard let i = currentIndex else { return }
-        // 动图解码很占内存，不预加载；视频只预加载静帧
-        let neighbors = [i + 1, i - 1, i + 2, i - 2].filter { items.indices.contains($0) }.map { items[$0] }
+    private func preloadNeighbors(generation: Int) async {
+        guard !Task.isCancelled, generation == loadGeneration else { return }
+        let neighbors = neighborsForPreload()
+        // 动图解码很占内存，不预加载整图；视频只预加载静帧。
         let variants = neighbors.filter { $0.format != .gif }.map { ($0, displayVariant(for: $0)) }
-        let pipeline = self.pipeline
-        Task {
-            // 要保留的范围在真正执行时按最新位置算，并且总是包含当前项：
-            // 否则快速跳转时，按旧位置算出的取消会误杀当前图片的解码
-            await pipeline.cancelAll(except: keepSet())
-            for (item, variant) in variants {
-                if item.format == .raw { await pipeline.preload(item, .rawPreview) }
-                await pipeline.preload(item, variant)
-            }
-        }
+        let keep = Set(neighbors.map(\.url) + [current?.url].compactMap { $0 })
+        await pipeline.updatePreloads(variants, keeping: keep, generation: generation)
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         for item in neighbors { prefetchAmbient(for: item) }
     }
 
-    /// 当前项和前后各 2 张
-    private func keepSet() -> Set<URL> {
-        guard let i = currentIndex else { return [] }
-        var keep = Set((i - 2...i + 2).filter { items.indices.contains($0) }.map { items[$0].url })
-        if let current { keep.insert(current.url) }
-        if let displayedItem { keep.insert(displayedItem.url) }
-        return keep
+    private func neighborsForPreload() -> [MediaItem] {
+        guard let index = currentIndex else { return [] }
+        let ahead = Navigation.preloadTargets(from: index, direction: preloadDirection, count: items.count,
+                                             wrap: settings.wrapAround)
+        let directionalRAW = ahead.map { items[$0] }.filter { $0.format == .raw }
+        let other = [index + 1, index - 1, index + 2, index - 2]
+            .filter { items.indices.contains($0) }.map { items[$0] }.filter { $0.format != .raw }
+        return directionalRAW + other
+    }
+
+    private func preloadKeepSet() -> Set<URL> {
+        Set(neighborsForPreload().map(\.url) + [current?.url].compactMap { $0 })
     }
 
     /// 放大超过屏幕解码尺寸时，换成原始分辨率

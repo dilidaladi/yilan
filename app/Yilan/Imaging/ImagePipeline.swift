@@ -21,8 +21,24 @@ actor ImagePipeline {
         override func isEqual(_ object: Any?) -> Bool { (object as? KeyBox)?.key == key }
     }
 
+    private struct Work {
+        let id: UUID
+        let task: Task<DecodedImage, Error>
+    }
+
+    private struct RawRequest {
+        let id: UUID
+        let key: Key
+        var foreground: Bool
+        var permit: CheckedContinuation<Void, Error>?
+    }
+
     private let cache = NSCache<KeyBox, DecodedImage>()
-    private var inFlight: [Key: Task<DecodedImage, Error>] = [:]
+    private var inFlight: [Key: Work] = [:]
+    // 前台在前；每次看图请求把自己的任务移到最前，预加载则保持翻页顺序。
+    private var pendingRaw: [RawRequest] = []
+    private var activeRaw: UUID?
+    private var preloadGeneration = 0
     /// 已知打不开的文件（只记文件本身损坏的；文件不见了、读不了不记，下次还会重试）
     private var failures: [Key: DecodeFailure] = [:]
     private let decode: Decode
@@ -56,26 +72,96 @@ actor ImagePipeline {
     }
 
     private func load(_ item: MediaItem, _ variant: ImageDecoder.Variant, priority: TaskPriority) async throws -> DecodedImage {
+        try Task.checkCancellation()
         let key = Self.key(item, variant)
         if let hit = cache.object(forKey: KeyBox(key)) { return hit }
         if let failure = failures[key] { throw failure }
-        let task: Task<DecodedImage, Error>
+        return try await request(key, priority: priority).value
+    }
+
+    private func request(_ key: Key, priority: TaskPriority) -> Task<DecodedImage, Error> {
+        let foreground = priority.rawValue > TaskPriority.utility.rawValue
         if let running = inFlight[key] {
-            task = running
-        } else {
-            let decode = self.decode
-            task = Task.detached(priority: priority) { try await decode(item, variant) }
-            inFlight[key] = task
+            if foreground { promoteRaw(running.id) }
+            return running.task
         }
-        // 等待期间这一项可能已被 cancelAll 移走、又换成了新的解码：只清掉自己那一个
-        defer { if inFlight[key] == task { inFlight[key] = nil } }
-        do {
-            let result = try await task.value
-            cache.setObject(result, forKey: KeyBox(key), cost: result.memoryCost)
-            return result
-        } catch let failure as DecodeFailure {
-            if failure.kind.isRemembered { failures[key] = failure }
-            throw failure
+        return start(key, priority: priority, foreground: foreground)
+    }
+
+    private func start(_ key: Key, priority: TaskPriority, foreground: Bool) -> Task<DecodedImage, Error> {
+        let id = UUID()
+        let queued = key.item.format == .raw && key.variant != .rawPreview
+        if queued {
+            let request = RawRequest(id: id, key: key, foreground: foreground)
+            if foreground {
+                pendingRaw.insert(request, at: 0)
+            } else {
+                pendingRaw.append(request)
+            }
+        }
+        let decode = self.decode
+        let task = Task.detached(priority: priority) {
+            do {
+                if queued {
+                    try await self.waitForRawSlot(id)
+                    try Task.checkCancellation()
+                }
+                let result = try await decode(key.item, key.variant)
+                if queued { try Task.checkCancellation() }
+                await self.finished(key, id: id, result: .success(result))
+                return result
+            } catch {
+                await self.finished(key, id: id, result: .failure(error))
+                throw error
+            }
+        }
+        inFlight[key] = Work(id: id, task: task)
+        return task
+    }
+
+    private func waitForRawSlot(_ id: UUID) async throws {
+        try Task.checkCancellation()
+        try await withCheckedThrowingContinuation { (permit: CheckedContinuation<Void, Error>) in
+            guard let index = pendingRaw.firstIndex(where: { $0.id == id }) else {
+                permit.resume(throwing: CancellationError())
+                return
+            }
+            pendingRaw[index].permit = permit
+            startNextRaw()
+        }
+    }
+
+    private func promoteRaw(_ id: UUID) {
+        guard let index = pendingRaw.firstIndex(where: { $0.id == id }) else { return }
+        var request = pendingRaw.remove(at: index)
+        request.foreground = true
+        pendingRaw.insert(request, at: 0)
+        startNextRaw()
+    }
+
+    private func startNextRaw() {
+        guard activeRaw == nil, let request = pendingRaw.first, let permit = request.permit else { return }
+        pendingRaw.removeFirst()
+        activeRaw = request.id
+        permit.resume()
+    }
+
+    private func finished(_ key: Key, id: UUID, result: Result<DecodedImage, Error>) {
+        if inFlight[key]?.id == id {
+            inFlight[key] = nil
+            switch result {
+            case .success(let image):
+                cache.setObject(image, forKey: KeyBox(key), cost: image.memoryCost)
+            case .failure(let error):
+                if let failure = error as? DecodeFailure, failure.kind.isRemembered {
+                    failures[key] = failure
+                }
+            }
+        }
+        if activeRaw == id {
+            // 即使任务已取消，ImageIO 也可能继续工作；等它实际返回才释放名额。
+            activeRaw = nil
+            startNextRaw()
         }
     }
 
@@ -83,15 +169,45 @@ actor ImagePipeline {
     func preload(_ item: MediaItem, _ variant: ImageDecoder.Variant) {
         let key = Self.key(item, variant)
         guard cache.object(forKey: KeyBox(key)) == nil, failures[key] == nil, inFlight[key] == nil else { return }
-        Task(priority: .utility) { _ = try? await self.image(item, variant, priority: .utility, retryIfCancelled: false) }
+        _ = start(key, priority: .utility, foreground: false)
+    }
+
+    /// 一次更新取消过期预加载、登记当前图，并让仍在等待的 RAW 按新方向排序。
+    func updatePreloads(_ requests: [(MediaItem, ImageDecoder.Variant)], keeping keep: Set<URL>, generation: Int,
+                        current: (MediaItem, ImageDecoder.Variant)? = nil) {
+        guard !Task.isCancelled, generation >= preloadGeneration else { return }
+        preloadGeneration = generation
+        let currentKey = current.map { Self.key($0.0, $0.1) }
+        cancelOutside(currentKey.map { keep.union([$0.url]) } ?? keep)
+        if let currentKey, cache.object(forKey: KeyBox(currentKey)) == nil, failures[currentKey] == nil {
+            _ = request(currentKey, priority: .userInitiated)
+        }
+        for (item, variant) in requests { preload(item, variant) }
+        for (item, variant) in requests.reversed() {
+            let key = Self.key(item, variant)
+            guard key != currentKey, let index = pendingRaw.firstIndex(where: { $0.key == key }) else { continue }
+            var request = pendingRaw.remove(at: index)
+            request.foreground = false
+            let beforePreloads = pendingRaw.firstIndex(where: { !$0.foreground }) ?? pendingRaw.endIndex
+            pendingRaw.insert(request, at: beforePreloads)
+        }
+        startNextRaw()
     }
 
     /// 取消不在 keep 里的进行中的解码（切换太快时，旧的预加载不再需要）
     func cancelAll(except keep: Set<URL>) {
-        for (key, task) in inFlight where !keep.contains(key.url) {
-            task.cancel()
+        cancelOutside(keep)
+        startNextRaw()
+    }
+
+    private func cancelOutside(_ keep: Set<URL>) {
+        for (key, work) in inFlight where !keep.contains(key.url) {
+            work.task.cancel()
             inFlight[key] = nil
         }
+        let canceled = pendingRaw.filter { !keep.contains($0.key.url) }
+        pendingRaw.removeAll { !keep.contains($0.key.url) }
+        for request in canceled { request.permit?.resume(throwing: CancellationError()) }
     }
 
     /// 忘掉记住的失败（重新打开文件夹时调用：文件可能已经被修好或换掉）
@@ -119,6 +235,11 @@ actor ImagePipeline {
 
     func isInFlight(_ item: MediaItem, _ variant: ImageDecoder.Variant) -> Bool {
         inFlight[Self.key(item, variant)] != nil
+    }
+
+    func isQueuedForeground(_ item: MediaItem, _ variant: ImageDecoder.Variant) -> Bool {
+        let key = Self.key(item, variant)
+        return pendingRaw.contains { $0.key == key && $0.foreground }
     }
 
     func rememberedFailure(_ item: MediaItem, _ variant: ImageDecoder.Variant) -> DecodeFailure? {

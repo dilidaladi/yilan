@@ -4,6 +4,11 @@
 
 ## 未发布
 
+## [v0.3.5](https://github.com/dilidaladi/yilan/releases/tag/v0.3.5)（2026-11-28）
+
+- RAW 高清解码一次处理一张，优先解码当前照片。相机内嵌预览可以同时准备，以便先显示画面。
+- RAW 预加载沿翻页方向，优先准备接下来的两项。掉头或跳转时取消已离开预加载范围的任务。
+
 ## [v0.3.4](https://github.com/dilidaladi/yilan/releases/tag/v0.3.4)（2026-11-28）
 
 - macOS 无法解码 RAW 原图时，尝试显示相机内嵌的预览图，并标注「相机预览图」。
