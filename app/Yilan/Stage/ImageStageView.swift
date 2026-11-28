@@ -20,8 +20,8 @@ final class ImageStageView: NSView {
     var onNavigate: ((Int) -> Void)?
     var onZoomChanged: ((Int?) -> Void)?
     var onNeedsFullResolution: (() -> Void)?
-    /// 所在屏幕的长边物理像素变了（换了屏幕、缩放比例变了），参数是新的像素数
-    var onDisplayChanged: ((Int) -> Void)?
+    /// 所在屏幕和视图各自的长边物理像素数。
+    var onDisplayChanged: ((Int, Int) -> Void)?
 
     /// 适应窗口时图片可以占用的区域（距窗口四边）
     var fitInsets = NSEdgeInsets(top: 64, left: 32, bottom: 132, right: 32) {
@@ -53,6 +53,8 @@ final class ImageStageView: NSView {
     private var zoomCenter: CGPoint = .zero
     private var reportedZoom: Int?
     private var frameBeforeTitleBarFill: CGRect?
+    private var displayReportScheduled = false
+    private var reportedDisplay: (screen: Int, viewport: Int)?
 
     // 滚轮切换
     private var scrollAccumulator: CGFloat = 0
@@ -90,6 +92,7 @@ final class ImageStageView: NSView {
     override func layout() {
         super.layout()
         layoutImage(animated: false)
+        reportDisplay()
     }
 
     /// 画面上面盖着的控件（视频的大播放按钮、出错提示、左右箭头等）会把滚轮吃掉，
@@ -101,7 +104,10 @@ final class ImageStageView: NSView {
         wheelMonitor = nil
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
-        guard let window else { return }
+        guard let window else {
+            reportedDisplay = nil
+            return
+        }
         // 窗口拖到另一块屏幕：两块屏幕缩放比例相同时不会触发 viewDidChangeBackingProperties，单独监听
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeScreenNotification, object: window, queue: .main
@@ -131,10 +137,20 @@ final class ImageStageView: NSView {
     }
 
     private func reportDisplay() {
-        guard let screen = window?.screen else { return }
-        let pixels = BrowserModel.maxPixel(for: screen)
-        // 可能在视图更新过程中被调用，推迟到下一轮再改状态
-        DispatchQueue.main.async { [weak self] in self?.onDisplayChanged?(pixels) }
+        guard window != nil, !displayReportScheduled else { return }
+        displayReportScheduled = true
+        // 下一轮读取最新尺寸并更新模型，避免在布局时改状态。
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            displayReportScheduled = false
+            guard let screen = window?.screen, let onDisplayChanged else { return }
+            let screenPixels = BrowserModel.maxPixel(for: screen)
+            let viewportPixels = Int((max(bounds.width, bounds.height) * backingScale).rounded(.up))
+            guard viewportPixels > 0,
+                  reportedDisplay?.screen != screenPixels || reportedDisplay?.viewport != viewportPixels else { return }
+            reportedDisplay = (screenPixels, viewportPixels)
+            onDisplayChanged(screenPixels, viewportPixels)
+        }
     }
 
     private var backingScale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2 }
@@ -457,7 +473,7 @@ struct ImageStage: NSViewRepresentable {
     let onNavigate: (Int) -> Void
     let onZoomChanged: (Int?) -> Void
     let onNeedsFullResolution: () -> Void
-    var onDisplayChanged: (Int) -> Void = { _ in }
+    var onDisplayChanged: (Int, Int) -> Void = { _, _ in }
 
     final class Coordinator {
         var lastZoomSerial: Int?

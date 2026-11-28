@@ -81,7 +81,9 @@ struct RootView: View {
             onNavigate: { model.step($0) },
             onZoomChanged: { model.zoomPercent = $0 },
             onNeedsFullResolution: { model.requestFullResolution() },
-            onDisplayChanged: { model.displayDidChange(maxPixel: $0) }
+            onDisplayChanged: { screen, viewport in
+                model.displayDidChange(maxPixel: screen, viewportMaxPixel: viewport)
+            }
         )
         .contextMenu {
             if let item = model.current { FileContextMenu(item: item, model: model) }

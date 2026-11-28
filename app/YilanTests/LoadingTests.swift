@@ -128,7 +128,7 @@ struct PipelineTests {
         #expect(await !p.isInFlight(a, variant))
         #expect(await p.isInFlight(b, variant))
         await fake.release(b.url)
-        #expect(await waitUntil { await p.cached(b, variant) != nil })
+        #expect(await waitUntil { p.cached(b, variant) != nil })
     }
 
     @Test("正在等的解码被别人取消：调用方没被取消就重新解码")
@@ -142,7 +142,7 @@ struct PipelineTests {
         #expect(await waitUntil { await fake.callCount(a.url) == 2 })
         await fake.release(a.url)
         _ = try await waiter.value
-        #expect(await p.cached(a, variant) != nil)
+        #expect(p.cached(a, variant) != nil)
     }
 
     @Test("旧解码结束时，新解码仍在进行中记录里")
@@ -209,7 +209,7 @@ struct RawDecodeQueueTests {
         await pipeline.preload(neighbor, display)
         await pipeline.preload(current, display)
         await pipeline.preload(current, .rawPreview)
-        try #require(await waitUntil { await pipeline.cached(current, .rawPreview) != nil })
+        try #require(await waitUntil { pipeline.cached(current, .rawPreview) != nil })
 
         let load = Task { try await pipeline.image(current, display) }
         try #require(await waitUntil { await pipeline.isQueuedForeground(current, display) })
@@ -221,11 +221,11 @@ struct RawDecodeQueueTests {
 
         await decoder.open(2)
         let shown = try await load.value
-        #expect(await pipeline.cached(current, display) === shown)
+        #expect(pipeline.cached(current, display) === shown)
         try #require(await waitUntil { await decoder.calls == 3 })
         #expect(await decoder.order == [active.url, current.url, neighbor.url])
         await decoder.open(3)
-        try #require(await waitUntil { await pipeline.cached(neighbor, display) != nil })
+        try #require(await waitUntil { pipeline.cached(neighbor, display) != nil })
     }
 
     @Test("只预取最近 RAW 的内嵌预览，取消后等实际退出才开始下一次预取")
@@ -260,9 +260,9 @@ struct RawDecodeQueueTests {
             return await previews.calls == 2
         })
         #expect(await previews.order == [first.url, second.url])
-        #expect(await pipeline.cached(first, .rawPreview) == nil)
+        #expect(pipeline.cached(first, .rawPreview) == nil)
         await previews.open(2)
-        try #require(await waitUntil { await pipeline.cached(second, .rawPreview) != nil })
+        try #require(await waitUntil { pipeline.cached(second, .rawPreview) != nil })
     }
 
     @Test("切图时同时登记当前图、调整预加载顺序、取消过期解码")
@@ -294,17 +294,17 @@ struct RawDecodeQueueTests {
         await decoder.open(1)
         try #require(await waitUntil { await decoder.calls == 2 })
         #expect(await decoder.order == [old.url, current.url])
-        #expect(await pipeline.cached(old, display) == nil)
+        #expect(pipeline.cached(old, display) == nil)
         await decoder.open(2)
         let shown = try await load.value
-        #expect(await pipeline.cached(current, display) === shown)
+        #expect(pipeline.cached(current, display) === shown)
         try #require(await waitUntil { await decoder.calls == 3 })
         #expect(await decoder.order == [old.url, current.url, first.url])
         await decoder.open(3)
         try #require(await waitUntil { await decoder.calls == 4 })
         #expect(await decoder.order == [old.url, current.url, first.url, second.url])
         await decoder.open(4)
-        try #require(await waitUntil { await pipeline.cached(second, display) != nil })
+        try #require(await waitUntil { pipeline.cached(second, display) != nil })
 
         await pipeline.updatePreloads([], keeping: [], generation: 3, current: (current, display))
         #expect(await !pipeline.isInFlight(current, display))
@@ -543,6 +543,50 @@ struct FastSwitchTests {
             && model.placeholder == nil && model.failure == nil
     }
 
+    @Test("RAW 按画布尺寸解码，窗口变大时补解，放大可看原始分辨率")
+    func rawDisplayFitsViewport() async throws {
+        let item = fakeItem("photo.raf", folder: folder)
+        let originalWidth = 4608
+        let originalHeight = 64
+        let originalSize = CGSize(width: originalWidth, height: originalHeight)
+        let pipeline = ImagePipeline { _, variant in
+            let width: Int
+            switch variant {
+            case .display(let maxPixel): width = min(maxPixel, originalWidth)
+            case .rawPreview: width = 160
+            case .full: width = originalWidth
+            }
+            let height = max(1, width * originalHeight / originalWidth)
+            return DecodedImage(image: pixel(width, height), pixelSize: originalSize,
+                                isPreview: variant == .rawPreview, isDownsampled: width < originalWidth)
+        }
+        let model = BrowserModel(settings: AppSettings(defaults: freshDefaults()),
+                                 recents: RecentFolders(defaults: freshDefaults()), pipeline: pipeline)
+        model.displayDidChange(maxPixel: 5120, viewportMaxPixel: 1280)
+        model.apply(FolderScanner.Result(folder: URL(fileURLWithPath: folder), items: [item], initialIndex: 0))
+        try #require(await waitUntil { isFullyShown(model, item) && model.displayed?.image.width == 1280 })
+        #expect(model.displayed?.pixelSize == originalSize)
+        #expect(model.displayed?.isDownsampled == true)
+        #expect(pipeline.cached(item, .display(maxPixel: 5120)) == nil)
+
+        model.displayDidChange(maxPixel: 5120, viewportMaxPixel: 2050)
+        try #require(await waitUntil { model.displayed?.image.width == 2304 })
+        let enlarged = try #require(model.displayed)
+        #expect(enlarged.image.height == 32)
+        #expect(enlarged.pixelSize == originalSize)
+        model.select(nil)
+        model.select(0)
+        #expect(model.displayed === enlarged)
+
+        model.displayDidChange(maxPixel: 5120, viewportMaxPixel: 1000)
+        #expect(model.displayed === enlarged)
+        #expect(pipeline.cached(item, .display(maxPixel: 1024)) == nil)
+        model.requestFullResolution()
+        try #require(await waitUntil { model.displayed?.image.width == originalWidth })
+        #expect(model.displayed?.image.height == originalHeight)
+        #expect(model.displayed?.isDownsampled == false)
+    }
+
     @Test("相机预览走正常显示缓存，切到 JPEG 时清除预览状态")
     func cameraPreviewTracksCurrentImage() async throws {
         let dir = try fixtureCopy()
@@ -556,7 +600,10 @@ struct FastSwitchTests {
         let raw = try #require(model.current)
         try #require(await waitUntil { model.isShowingCameraPreview && !model.isDecodingRaw })
         #expect(isFullyShown(model, raw))
-        #expect(await pipeline.cached(raw, .display(maxPixel: 640))?.isCameraPreview == true)
+        #expect(pipeline.cached(raw, .display(maxPixel: 640))?.isCameraPreview == true)
+        model.displayDidChange(maxPixel: 1280, viewportMaxPixel: 1024)
+        try #require(await waitUntil { model.displayed?.image.width == 1024 })
+        #expect(model.isShowingCameraPreview)
         let next = try #require(model.items.firstIndex(where: { $0.name == "IMG_2034.jpg" }))
         model.select(next)
         try #require(await waitUntil { isFullyShown(model, model.items[next]) })

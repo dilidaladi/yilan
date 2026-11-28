@@ -21,6 +21,16 @@ actor ImagePipeline {
         override func isEqual(_ object: Any?) -> Bool { (object as? KeyBox)?.key == key }
     }
 
+    // NSCache 支持跨线程读写；选图时可以立即读取已完成的帧，队列仍由 actor 管理。
+    private final class ImageCache: @unchecked Sendable {
+        let storage = NSCache<KeyBox, DecodedImage>()
+
+        init() {
+            storage.totalCostLimit = 900 * 1024 * 1024
+            storage.countLimit = 16
+        }
+    }
+
     private struct Work {
         let id: UUID
         let task: Task<DecodedImage, Error>
@@ -33,7 +43,7 @@ actor ImagePipeline {
         var permit: CheckedContinuation<Void, Error>?
     }
 
-    private let cache = NSCache<KeyBox, DecodedImage>()
+    private nonisolated let cache = ImageCache()
     private var inFlight: [Key: Work] = [:]
     // 前台在前；每次看图请求把自己的任务移到最前，预加载则保持翻页顺序。
     private var pendingRaw: [RawRequest] = []
@@ -47,9 +57,6 @@ actor ImagePipeline {
 
     init(decode: @escaping Decode = { try await ImageDecoder.decode($0, variant: $1) }) {
         self.decode = decode
-        // 屏幕尺寸的图约 30–70 MB，留出前后各 2 张 + 当前 + 少量历史的空间
-        cache.totalCostLimit = 900 * 1024 * 1024
-        cache.countLimit = 16
     }
 
     static func key(_ item: MediaItem, _ variant: ImageDecoder.Variant) -> Key {
@@ -57,8 +64,8 @@ actor ImagePipeline {
     }
 
     /// 只查缓存，不触发解码
-    func cached(_ item: MediaItem, _ variant: ImageDecoder.Variant) -> DecodedImage? {
-        cache.object(forKey: KeyBox(Self.key(item, variant)))
+    nonisolated func cached(_ item: MediaItem, _ variant: ImageDecoder.Variant) -> DecodedImage? {
+        cache.storage.object(forKey: KeyBox(Self.key(item, variant)))
     }
 
     /// 取图：命中缓存直接返回；已经在解码就等它；否则开始解码。
@@ -76,7 +83,7 @@ actor ImagePipeline {
     private func load(_ item: MediaItem, _ variant: ImageDecoder.Variant, priority: TaskPriority) async throws -> DecodedImage {
         try Task.checkCancellation()
         let key = Self.key(item, variant)
-        if let hit = cache.object(forKey: KeyBox(key)) { return hit }
+        if let hit = cache.storage.object(forKey: KeyBox(key)) { return hit }
         if let failure = failures[key] { throw failure }
         return try await request(key, priority: priority).value
     }
@@ -154,7 +161,7 @@ actor ImagePipeline {
             inFlight[key] = nil
             switch result {
             case .success(let image):
-                cache.setObject(image, forKey: KeyBox(key), cost: image.memoryCost)
+                cache.storage.setObject(image, forKey: KeyBox(key), cost: image.memoryCost)
             case .failure(let error):
                 if let failure = error as? DecodeFailure, failure.kind.isRemembered {
                     failures[key] = failure
@@ -171,7 +178,7 @@ actor ImagePipeline {
     /// 后台预加载（不等待结果）
     func preload(_ item: MediaItem, _ variant: ImageDecoder.Variant) {
         let key = Self.key(item, variant)
-        guard cache.object(forKey: KeyBox(key)) == nil, failures[key] == nil, inFlight[key] == nil else { return }
+        guard cached(item, variant) == nil, failures[key] == nil, inFlight[key] == nil else { return }
         _ = start(key, priority: .utility, foreground: false)
     }
 
@@ -182,7 +189,7 @@ actor ImagePipeline {
         preloadGeneration = generation
         let currentKey = current.map { Self.key($0.0, $0.1) }
         cancelOutside(currentKey.map { keep.union([$0.url]) } ?? keep)
-        if let currentKey, cache.object(forKey: KeyBox(currentKey)) == nil, failures[currentKey] == nil {
+        if let currentKey, cache.storage.object(forKey: KeyBox(currentKey)) == nil, failures[currentKey] == nil {
             _ = request(currentKey, priority: .userInitiated)
         }
         for (item, variant) in requests { preload(item, variant) }
@@ -232,11 +239,11 @@ actor ImagePipeline {
 
     /// 内存紧张：清空大图缓存（正在显示的那张由界面持有，不受影响）
     func trimMemory() {
-        cache.removeAllObjects()
+        cache.storage.removeAllObjects()
     }
 
     func removeAll() {
-        cache.removeAllObjects()
+        cache.storage.removeAllObjects()
         failures.removeAll()
     }
 

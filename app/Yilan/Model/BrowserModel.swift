@@ -103,6 +103,7 @@ final class BrowserModel {
     @ObservationIgnored private let ambientCache = NSCache<MediaItemCacheKey, CGImageBox>()
     /// 大图区所在屏幕的长边物理像素（由大图区报告；没报告前按当前屏幕估算）
     @ObservationIgnored var screenMaxPixel: Int?
+    @ObservationIgnored private var rawViewportMaxPixel: Int?
     /// 播放器报告放不了的视频：它的静帧解码好了也不显示，保持出错卡片
     @ObservationIgnored private var unplayable: MediaItem?
 
@@ -347,27 +348,41 @@ final class BrowserModel {
     }
 
     private func displayVariant(for item: MediaItem) -> ImageDecoder.Variant {
-        .display(maxPixel: displayMaxPixel)
+        let screen = displayMaxPixel
+        return .display(maxPixel: item.format == .raw ? min(screen, rawViewportMaxPixel ?? screen) : screen)
     }
 
-    /// 窗口换了屏幕或缩放比例变了（例如从普通显示器拖到 Retina 屏）：记下新的解码尺寸；
-    /// 变大时把当前图片按新尺寸重新解码，否则一直是模糊的
-    func displayDidChange(maxPixel: Int) {
-        guard maxPixel > 0, maxPixel != screenMaxPixel else { return }
-        let previous = displayMaxPixel
+    /// 记下屏幕和视图的物理像素，窗口变大时补解更清晰的图。
+    func displayDidChange(maxPixel: Int, viewportMaxPixel: Int) {
+        guard maxPixel > 0, viewportMaxPixel > 0 else { return }
+        let previous = current.map { displayVariant(for: $0) }
         screenMaxPixel = maxPixel
-        guard maxPixel > previous, fullResTask == nil, !isDecodingRaw, failure == nil,
+        // 向上取整，避免连续拖动调整窗口时为每个像素建立一个缓存版本。
+        let viewport = min(maxPixel, viewportMaxPixel)
+        rawViewportMaxPixel = ((viewport + 255) / 256) * 256
+        guard let item = current, let previous, case .display(let oldSize) = previous,
+              case .display(let newSize) = displayVariant(for: item), newSize > oldSize else { return }
+        upgradeDisplayIfNeeded()
+    }
+
+    private func upgradeDisplayIfNeeded() {
+        guard fullResTask == nil, !isDecodingRaw, failure == nil,
               let item = current, item == displayedItem, item.kind == .image,
-              let shown = displayed, !shown.isPreview, !shown.isCameraPreview,
-              shown.isDownsampled || item.format == .svg,
+              let shown = displayed, !shown.isPreview,
+              shown.isDownsampled || shown.isCameraPreview || item.format == .svg,
+              case .display(let maxPixel) = displayVariant(for: item),
               max(shown.image.width, shown.image.height) < maxPixel else { return }
         let variant = displayVariant(for: item)
+        let generation = loadGeneration
         fullResTask = Task {
-            defer { fullResTask = nil }
-            // 期间已经换成了原始分辨率等更清晰的版本就不替换
-            guard let image = try? await pipeline.image(item, variant), !Task.isCancelled, item == current,
-                  image !== displayed, (displayed?.image.width ?? 0) < image.image.width else { return }
+            let image = try? await pipeline.image(item, variant)
+            guard !Task.isCancelled, generation == loadGeneration else { return }
+            fullResTask = nil
+            // 期间已经换成了原始分辨率等更清晰的版本就不替换。
+            guard let image, item == current, let displayed,
+                  max(displayed.image.width, displayed.image.height) < max(image.image.width, image.image.height) else { return }
             show(image, for: item)
+            if displayVariant(for: item) != variant { upgradeDisplayIfNeeded() }
         }
     }
 
@@ -400,22 +415,32 @@ final class BrowserModel {
             return
         }
         updateAmbient(for: item)
-        let variant = displayVariant(for: item)
+        let raw = item.format == .raw
+        let initialVariant = displayVariant(for: item)
+        let ready = raw ? pipeline.cached(item, initialVariant) : nil
+        let preview = raw && ready == nil ? pipeline.cached(item, .rawPreview) : nil
+        if let ready {
+            show(ready, for: item)
+        } else if let preview {
+            show(preview, for: item)
+            isDecodingRaw = true
+        }
         loadTask = Task {
             let isStale = { Task.isCancelled || self.loadGeneration != generation || self.current != item }
             guard !isStale() else { return }
+            let variant = ready == nil ? displayVariant(for: item) : initialVariant
             let neighbors = neighborsForPreload()
             let keep = Set(neighbors.map(\.url) + [item.url])
-            let raw = item.format == .raw
             let ahead = raw ? neighbors.filter { $0.format == .raw }.map { ($0, displayVariant(for: $0)) } : []
             // 提前把下一批 RAW 排好，当前图完成后队列立即继续。
             await pipeline.updatePreloads(ahead, keeping: keep, generation: generation,
                                           current: raw ? (item, variant) : nil, warmNearestRawPreview: raw)
             guard !isStale() else { return }
-            let hit = await pipeline.cached(item, variant)
-            guard !isStale() else { return }
+            let hit = ready ?? pipeline.cached(item, variant)
             if let hit {
-                show(hit, for: item)
+                if hit !== displayed || displayedItem != item { show(hit, for: item) }
+                isDecodingRaw = false
+                if raw, displayVariant(for: item) != variant { upgradeDisplayIfNeeded() }
                 await preloadNeighbors(generation: generation)
                 return
             }
@@ -427,7 +452,7 @@ final class BrowserModel {
                 placeholder = ThumbnailStore.shared.cached(item)?.image
             }
             // 当前 RAW 大图已排入队列；内嵌预览可以并行准备。
-            let previewTask: Task<Void, Never>? = raw ? Task {
+            let previewTask: Task<Void, Never>? = raw && preview == nil ? Task {
                 if let preview = try? await pipeline.image(item, .rawPreview), !isStale() {
                     show(preview, for: item)
                     isDecodingRaw = true
@@ -449,6 +474,7 @@ final class BrowserModel {
                 return   // 切到了别的文件
             }
             isDecodingRaw = false
+            if raw, displayVariant(for: item) != variant { upgradeDisplayIfNeeded() }
             await preloadNeighbors(generation: generation)
         }
     }
@@ -502,9 +528,12 @@ final class BrowserModel {
               !shown.isPreview, !shown.isCameraPreview, !isDecodingRaw,
               fullResTask == nil || fullResTask?.isCancelled == true else { return }
         let variant = fullVariant(for: item)
+        let generation = loadGeneration
         fullResTask = Task {
-            defer { fullResTask = nil }
-            guard let image = try? await pipeline.image(item, variant), !Task.isCancelled, item == current,
+            let image = try? await pipeline.image(item, variant)
+            guard !Task.isCancelled, generation == loadGeneration else { return }
+            fullResTask = nil
+            guard let image, item == current,
                   image !== displayed else { return }
             show(image, for: item)
         }
