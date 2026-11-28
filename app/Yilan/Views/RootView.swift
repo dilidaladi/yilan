@@ -344,6 +344,17 @@ struct RootView: View {
             if model.isDecodingRaw {
                 RawDecodingChip().padding(.top, toastTop + 4).transition(.opacity)
             }
+            if model.isShowingCameraPreview && model.toast == nil && model.openError == nil {
+                Label("相机预览图 · macOS 无法解码 RAW 原图", systemImage: "camera")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .regularGlass(Capsule())
+                    .padding(.top, toastTop + 4)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
 
             // 没有权限读文件夹等打开问题：常驻提示，下次打开时消失
             if let message = model.openError, model.toast == nil {
@@ -366,6 +377,7 @@ struct RootView: View {
         .frame(width: size.width, height: size.height, alignment: .top)
         .animation(.easeOut(duration: 0.2), value: model.toast)
         .animation(.easeOut(duration: 0.2), value: model.isDecodingRaw)
+        .animation(.easeOut(duration: 0.2), value: model.isShowingCameraPreview)
     }
 
     private var subtitle: String {
@@ -388,6 +400,9 @@ struct RootView: View {
         var format = item.formatName
         if let detail = decoded?.formatDetail { format += " · \(detail)" }
         parts.append(format)
+        if decoded?.isCameraPreview == true, model.toast != nil || model.openError != nil {
+            parts.append(String(localized: "相机预览图"))
+        }
         return DockMeta(name: item.name, dimensions: dims, trailing: parts.joined(separator: " · "), failed: false)
     }
 

@@ -220,6 +220,15 @@ private func realItem(_ url: URL) throws -> MediaItem {
                      fileSize: Int64(v.fileSize ?? 0), modificationDate: v.contentModificationDate ?? .distantPast)
 }
 
+private func rawWithEmbeddedJPEG(in directory: URL) throws -> URL {
+    // 前缀故意不给 ImageIO 一个能识别的 RAW 容器，保留真实 JPEG 供后备路径解码。
+    var data = Data("test camera container\n".utf8)
+    data.append(try Data(contentsOf: directory.appendingPathComponent("IMG_2034.jpg")))
+    let url = directory.appendingPathComponent("camera.nef")
+    try data.write(to: url)
+    return url
+}
+
 private func decodeFailure(_ item: MediaItem, _ variant: ImageDecoder.Variant = .display(maxPixel: 2000)) async -> DecodeFailure? {
     do {
         _ = try await ImageDecoder.decode(item, variant: variant)
@@ -231,6 +240,41 @@ private func decodeFailure(_ item: MediaItem, _ variant: ImageDecoder.Variant = 
 
 @Suite("解码：样例文件")
 struct DecoderFixtureTests {
+    @Test("系统解不了的 RAW 仍可显示内嵌 JPEG，尺寸以实际预览为准")
+    func rawCameraPreview() async throws {
+        let dir = try fixtureCopy()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try rawWithEmbeddedJPEG(in: dir)
+        let item = try realItem(url)
+        let bytes = try Data(contentsOf: url)
+        #expect(throws: DecodeFailure.self) { try ImageDecoder.decodeStill(item, maxPixel: 640) }
+        let image = try await ImageDecoder.decode(item, variant: .display(maxPixel: 640))
+        #expect(image.isCameraPreview && !image.isPreview)
+        #expect(image.image.width == 640 && image.image.height == 480)
+        #expect(image.pixelSize == CGSize(width: 640, height: 480))
+        #expect(try Data(contentsOf: url) == bytes)
+    }
+
+    @Test("RAW 解码失败、文件为空、文件无法读取和文件移除各有提示")
+    func rawFailureClassification() async throws {
+        let dir = try fixtureCopy()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let emptyURL = dir.appendingPathComponent("empty.nef")
+        try Data().write(to: emptyURL)
+        let empty = try realItem(emptyURL)
+        #expect(await decodeFailure(empty)?.reason == String(localized: "文件是空的。"))
+        let url = dir.appendingPathComponent("camera.nef")
+        try Data("test camera container without preview".utf8).write(to: url)
+        let item = try realItem(url)
+        let failure = try #require(await decodeFailure(item))
+        #expect(failure.kind == .rawDecodeFailed)
+        #expect(failure.reason == String(localized: "此版本的 macOS 无法解码这张 RAW 照片，也未能显示相机内嵌的预览图。"))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        #expect(await decodeFailure(item)?.kind == .unreadable)
+        try FileManager.default.removeItem(at: url)
+        #expect(await decodeFailure(item)?.kind == .missing)
+    }
+
     @Test("损坏的 JPEG：报“已损坏”")
     func broken() async throws {
         let dir = try fixtureCopy()
@@ -354,6 +398,26 @@ struct FastSwitchTests {
     private func isFullyShown(_ model: BrowserModel, _ item: MediaItem) -> Bool {
         model.current == item && model.displayedItem == item && model.displayed != nil
             && model.placeholder == nil && model.failure == nil
+    }
+
+    @Test("相机预览走正常显示缓存，切到 JPEG 时清除预览状态")
+    func cameraPreviewTracksCurrentImage() async throws {
+        let dir = try fixtureCopy()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try rawWithEmbeddedJPEG(in: dir)
+        let pipeline = ImagePipeline()
+        let model = BrowserModel(settings: AppSettings(defaults: freshDefaults()),
+                                 recents: RecentFolders(defaults: freshDefaults()), pipeline: pipeline)
+        model.screenMaxPixel = 640
+        model.apply(try FolderScanner.open(url))
+        let raw = try #require(model.current)
+        try #require(await waitUntil { model.isShowingCameraPreview && !model.isDecodingRaw })
+        #expect(isFullyShown(model, raw))
+        #expect(await pipeline.cached(raw, .display(maxPixel: 640))?.isCameraPreview == true)
+        let next = try #require(model.items.firstIndex(where: { $0.name == "IMG_2034.jpg" }))
+        model.select(next)
+        try #require(await waitUntil { isFullyShown(model, model.items[next]) })
+        #expect(!model.isShowingCameraPreview)
     }
 
     @Test("快速切走后，旧缓存查询不能覆盖当前画面")

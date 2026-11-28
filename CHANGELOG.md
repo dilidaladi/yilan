@@ -4,6 +4,11 @@
 
 ## 未发布
 
+## [v0.3.4](https://github.com/dilidaladi/yilan/releases/tag/v0.3.4)（2026-11-28）
+
+- macOS 无法解码 RAW 原图时，尝试显示相机内嵌的预览图，并标注「相机预览图」。
+- 预览也无法显示时说明解码情况。空文件、文件缺失或无法读取仍各有提示。
+
 ## [v0.3.3](https://github.com/dilidaladi/yilan/releases/tag/v0.3.3)（2026-11-28）
 
 - 轻编辑新增「拉直」。拖动滑块可在 ±45° 内微调，调节时显示参考线，旋转露出的空边会自动裁去。

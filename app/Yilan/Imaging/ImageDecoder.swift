@@ -27,6 +27,9 @@ enum ImageDecoder {
         try Task.checkCancellation()
         if let failure = accessFailure(item) { throw failure }
         if item.fileSize == 0 {
+            if item.format == .raw {
+                throw DecodeFailure(reason: String(localized: "文件是空的。"), detail: Formatting.fileSize(0))
+            }
             throw DecodeFailure(reason: String(localized: "文件是空的，或者不是有效的 \(item.formatName) 文件。", comment: "%@ 是格式名，例如 TIFF"),
                                 detail: String(localized: "文件头无法识别 · \(Formatting.fileSize(0))", comment: "%@ 是文件大小"))
         }
@@ -37,9 +40,11 @@ enum ImageDecoder {
             return try decodeSVG(item, maxPixel: variant.maxPixel ?? 4096)
         case .gif:
             return try decodeAnimated(item, maxPixel: variant.maxPixel)
-        case .standard, .raw:
-            if variant == .rawPreview { return try decodeEmbeddedPreview(item) }
+        case .standard:
             return try decodeStill(item, maxPixel: variant.maxPixel)
+        case .raw:
+            if variant == .rawPreview { return try decodeEmbeddedPreview(item) }
+            return try decodeRAW(item, variant: variant)
         }
     }
 
@@ -68,16 +73,57 @@ enum ImageDecoder {
         )
     }
 
+    private static func decodeRAW(_ item: MediaItem, variant: Variant) throws -> DecodedImage {
+        do {
+            return try decodeStill(item, maxPixel: variant.maxPixel)
+        } catch let failure as DecodeFailure where failure.kind == .corrupt {
+            try Task.checkCancellation()
+            if let failure = accessFailure(item) { throw failure }
+            if case .display(let maxPixel) = variant,
+               let preview = try cameraPreview(item, maxPixel: min(maxPixel, maxDecodePixel)) {
+                return preview
+            }
+            throw DecodeFailure(
+                reason: String(localized: "此版本的 macOS 无法解码这张 RAW 照片，也未能显示相机内嵌的预览图。"),
+                detail: "\(item.formatName) · \(Formatting.fileSize(item.fileSize))", kind: .rawDecodeFailed
+            )
+        }
+    }
+
+    private static func cameraPreview(_ item: MediaItem, maxPixel: Int) throws -> DecodedImage? {
+        let image: CGImage?
+        if let nativePreview = try? decodeEmbeddedPreview(item, maxPixel: maxPixel) {
+            image = nativePreview.image
+        } else {
+            try Task.checkCancellation()
+            if let failure = accessFailure(item) { throw failure }
+            do {
+                image = try EmbeddedRawPreview.decode(item.url, maxPixel: maxPixel)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw accessFailure(item) ?? unreadableFailure
+            }
+        }
+        try Task.checkCancellation()
+        if let failure = accessFailure(item) { throw failure }
+        guard let image else { return nil }
+        return DecodedImage(image: image, pixelSize: CGSize(width: image.width, height: image.height),
+                            isCameraPreview: true)
+    }
+
     /// RAW 内嵌预览：只取文件里已有的 JPEG 预览，不做完整解码
-    static func decodeEmbeddedPreview(_ item: MediaItem) throws -> DecodedImage {
+    static func decodeEmbeddedPreview(_ item: MediaItem, maxPixel: Int? = nil) throws -> DecodedImage {
         let source = try makeSource(item)
         let size = orientedPixelSize(source)
-        let options: [CFString: Any] = [
+        var options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
             kCGImageSourceCreateThumbnailFromImageAlways: false,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
         ]
+        if let maxPixel { options[kCGImageSourceThumbnailMaxPixelSize] = maxPixel }
+        try Task.checkCancellation()
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw DecodeFailure(reason: "没有内嵌预览", detail: "")   // 只在内部用（调用方会改为完整解码），不显示给用户，不用翻译
         }
@@ -266,10 +312,14 @@ enum ImageDecoder {
             return DecodeFailure(reason: String(localized: "文件已被移走或删除。"), detail: "", kind: .missing)
         }
         if !FileManager.default.isReadableFile(atPath: path) {
-            return DecodeFailure(reason: String(localized: "无法读取这个文件，可能没有访问权限，或者所在的磁盘已断开。"),
-                                 detail: "", kind: .unreadable)
+            return unreadableFailure
         }
         return nil
+    }
+
+    private static var unreadableFailure: DecodeFailure {
+        DecodeFailure(reason: String(localized: "无法读取这个文件，可能没有访问权限，或者所在的磁盘已断开。"),
+                      detail: "", kind: .unreadable)
     }
 
     /// 读取像素尺寸，EXIF 方向为 5–8（旋转 90°）时宽高互换

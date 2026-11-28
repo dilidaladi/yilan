@@ -12,6 +12,8 @@ final class DecodedImage: @unchecked Sendable {
     let frameDurations: [Double]
     /// RAW 内嵌预览图（还没换成完整解码的版本）
     let isPreview: Bool
+    /// 系统无法解码 RAW 时，用相机内嵌图作为最终画面。
+    let isCameraPreview: Bool
     /// 解码尺寸小于原图（为了适配屏幕做了缩小）
     let isDownsampled: Bool
     /// 视频时长（秒）
@@ -20,12 +22,14 @@ final class DecodedImage: @unchecked Sendable {
     let formatDetail: String?
 
     init(image: CGImage, pixelSize: CGSize, frames: [CGImage] = [], frameDurations: [Double] = [],
-         isPreview: Bool = false, isDownsampled: Bool = false, duration: Double? = nil, formatDetail: String? = nil) {
+         isPreview: Bool = false, isDownsampled: Bool = false, isCameraPreview: Bool = false,
+         duration: Double? = nil, formatDetail: String? = nil) {
         self.image = image
         self.pixelSize = pixelSize
         self.frames = frames
         self.frameDurations = frameDurations
         self.isPreview = isPreview
+        self.isCameraPreview = isCameraPreview
         self.isDownsampled = isDownsampled
         self.duration = duration
         self.formatDetail = formatDetail
@@ -46,6 +50,8 @@ struct DecodeFailure: Error, Sendable, Equatable {
     enum Kind: Sendable, Equatable {
         /// 文件本身坏了或格式不支持：换个时间再试也一样
         case corrupt
+        /// 系统无法解码 RAW，也未取得可显示的相机预览图。
+        case rawDecodeFailed
         /// 文件已被移走或删除
         case missing
         /// 读不了（没有权限、磁盘断开等），之后可能恢复
@@ -54,7 +60,7 @@ struct DecodeFailure: Error, Sendable, Equatable {
         case unplayable
 
         /// 要不要记在缓存里、不再重试
-        var isRemembered: Bool { self == .corrupt }
+        var isRemembered: Bool { self == .corrupt || self == .rawDecodeFailed }
     }
 
     /// 第一行说明，例如“文件已损坏，或者不是有效的 TIFF 图片。”

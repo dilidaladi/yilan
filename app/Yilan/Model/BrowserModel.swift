@@ -63,6 +63,9 @@ final class BrowserModel {
     private(set) var failure: DecodeFailure?
     /// RAW：内嵌预览已显示，正在后台完整解码
     private(set) var isDecodingRaw = false
+    var isShowingCameraPreview: Bool {
+        failure == nil && displayedItem == current && displayed?.isCameraPreview == true
+    }
     private(set) var ambient: CGImage?
     private(set) var ambientItemURL: URL?
 
@@ -347,7 +350,8 @@ final class BrowserModel {
         screenMaxPixel = maxPixel
         guard maxPixel > previous, fullResTask == nil, !isDecodingRaw, failure == nil,
               let item = current, item == displayedItem, item.kind == .image,
-              let shown = displayed, !shown.isPreview, shown.isDownsampled || item.format == .svg,
+              let shown = displayed, !shown.isPreview, !shown.isCameraPreview,
+              shown.isDownsampled || item.format == .svg,
               max(shown.image.width, shown.image.height) < maxPixel else { return }
         let variant = displayVariant(for: item)
         fullResTask = Task {
@@ -481,7 +485,7 @@ final class BrowserModel {
     func requestFullResolution() {
         // RAW 还在完整解码（现在显示的是内嵌预览）时不要再同时解一份原始分辨率
         guard let item = displayedItem, item == current, let shown = displayed, shown.isDownsampled,
-              !shown.isPreview, !isDecodingRaw,
+              !shown.isPreview, !shown.isCameraPreview, !isDecodingRaw,
               fullResTask == nil || fullResTask?.isCancelled == true else { return }
         let variant = fullVariant(for: item)
         fullResTask = Task {

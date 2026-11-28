@@ -1,6 +1,46 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "相机预览图" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Camera preview"
+          }
+        }
+      }
+    },
+    "相机预览图 · macOS 无法解码 RAW 原图" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Camera preview · macOS could not decode the RAW original"
+          }
+        }
+      }
+    },
+    "此版本的 macOS 无法解码这张 RAW 照片，也未能显示相机内嵌的预览图。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This version of macOS could not decode the RAW photo, and its embedded camera preview could not be displayed."
+          }
+        }
+      }
+    },
+    "文件是空的。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This file is empty."
+          }
+        }
+      }
+    },
     "角度过大，无法保留完整像素。" : {
       "localizations" : {
         "en" : {
